@@ -1,7 +1,8 @@
 use std::{borrow::Cow, collections::BinaryHeap, hash::BuildHasherDefault, mem::take};
 
 use anyhow::{Context, Result};
-use rustc_hash::FxHasher;
+use roaring::RoaringBitmap;
+use rustc_hash::{FxHashMap, FxHasher};
 use smallvec::SmallVec;
 use tracing::{Instrument, field::Empty};
 use turbo_prehash::BuildHasherExt;
@@ -243,6 +244,10 @@ pub async fn make_production_chunks(
                 let priority_boost_percent =
                     priority_boost_percent.map_or(150, |percent| percent as i64);
 
+                // If chunk group clusters are configured in `next.config.js` and the patterns
+                // match at least one route.
+                let has_clusters = heuristics.clusters.iter().any(|c| !c.is_empty());
+
                 let mut iterations = 0;
                 while chunks_to_merge.len() > 1 {
                     // Find best candidate
@@ -296,6 +301,12 @@ pub async fn make_production_chunks(
                             let b_rem = b_groups - o_groups;
 
                             /*
+                                This comment describes the algorithm with the default
+                                probabilities, 2/3 for N=1 and 1/3 for N=2 as well as
+                                the default request-cost. The six combinations in the
+                                N=2 case are also weighted equally. These things can
+                                change if custom chunking heuristics are configured.
+
                                 UNMERGED CASE
 
                                 from the total of `groups` chunk groups
@@ -373,80 +384,128 @@ pub async fn make_production_chunks(
                             */
 
                             /*
-                                The N = 2 case is more complicated, since we have to consider all possible combinations of the cases X, Y and Z for the two chunk groups:
+                                Each N = 2 case's probability `p` is the probability of navigating
+                                to a page in the first group, then from that page to the second
+                                group. That second probability is the transition probability,
+                                written trans(1 -> 2). The remaining chunk groups after the first
+                                pick: rem_g = groups - 1.
 
-                                p_x = a_rem/groups
-                                p_y = b_rem/groups
-                                p_z = o_groups/groups
+                                Route "clusters" can be configured to signal that users are more
+                                likely to navigate between pages in the same cluster. This changes
+                                the transition probability. When no clusters are configured:
 
-                                The chunk groups remaining after the first one has been picked
-                                rem_g = groups - 1
+                                    trans(X -> X) = (a_rem - 1)/rem_g      trans(X -> Y) = b_rem/rem_g
+                                    trans(Y -> Y) = (b_rem - 1)/rem_g      trans(Y -> X) = a_rem/rem_g
+                                    trans(Z -> Z) = (o_groups - 1)/rem_g   trans(X -> Z) = o_groups/rem_g
+                                                                           trans(Z -> X) = a_rem/rem_g
+                                                                           trans(Y -> Z) = o_groups/rem_g
+                                                                           trans(Z -> Y) = b_rem/rem_g
+
+                                and the N = 2 cases reduce to:
+                                case X + X (p = (a_rem/groups) * ((a_rem - 1)/rem_g))
+                                case Y + Y (p = (b_rem/groups) * ((b_rem - 1)/rem_g))
+                                case Z + Z (p = (o_groups/groups) * ((o_groups - 1)/rem_g))
+                                case X + Y (p = (a_rem/groups) * (b_rem/rem_g) + (b_rem/groups) * (a_rem/rem_g))
+                                case X + Z (p = (a_rem/groups) * (o_groups/rem_g) + (o_groups/groups) * (a_rem/rem_g))
+                                case Y + Z (p = (b_rem/groups) * (o_groups/rem_g) + (o_groups/groups) * (b_rem/rem_g))
+
+                                X, Y and Z are three sets of chunk groups:
+                                    X = the a_rem groups that load only chunk A
+                                    Y = the b_rem groups that load only chunk B
+                                    Z = the o_groups groups that load both
+
+                                Two groups in the same cluster form a pair. `c_ij` counts the
+                                ordered co-clustered pairs from set i to set j (computed below from
+                                the configured clusters); the diagonal counts pairs within a set:
+
+                                            | X (a_rem) | Y (b_rem) | Z (overlap)
+                                    --------+-----------+-----------+------------
+                                    X a_rem |    c_xx   |    c_xy   |    c_xz
+                                    Y b_rem |    c_xy   |    c_yy   |    c_yz
+                                    Z overl |    c_xz   |    c_yz   |    c_zz
+
+                                Each row sums to a set's paired degree:
+                                    paired_x = c_xx + c_xy + c_xz
+                                    paired_y = c_xy + c_yy + c_yz
+                                    paired_z = c_xz + c_yz + c_zz
+
+                                These aggregates become per-first-pick counts by dividing by the set
+                                size, so `rem_g - paired_1` stays a group count. `cf` (= 0.6) is the
+                                chance a navigation stays within a cluster.
+
+                                For a first pick in set 1, trans(1 -> 2) splits on whether the
+                                navigation stays within a cluster:
+
+                                                    Will the navigation stay
+                                                       within a cluster?
+                                                    /                    \
+                                             yes (cf)                  no (1 - cf)
+                                                  /                        \
+                                       Does it go to set 2?         Does it go to set 2?
+                                                |                            |
+                                         c_12 / paired_1     2_non_paired / (rem_g - paired_1)
+
+                                    trans(1 -> 2) = cf       * (c_12         / paired_1)
+                                                  + (1 - cf) * (2_non_paired / (rem_g - paired_1))
+
+                                where c_12, paired_1 and 2_non_paired = count_2 - c_12 are per first
+                                pick (count_2 is the size of set 2). When set 1 == set 2, count_2 and
+                                2_non_paired drop the already-picked page (an extra -1).
+
+                                If a first pick in set 1 has no pairs (paired_1 == 0) there are no
+                                clusters to stay within, so trans(1 -> 2) = count_2 / rem_g.
 
                                 UNMERGED CASE (N = 2):
-                                case X + X (p = (a_rem/groups) * ((a_rem - 1)/rem_g)): size = a_size, requests = 1
-                                case Y + Y (p = (b_rem/groups) * ((b_rem - 1)/rem_g)): size = b_size, requests = 1
-                                case Z + Z (p = (o_groups/groups) * (o_groups - 1)/rem_g): size = a_size + b_size, requests = 2
-                                case X + Y (p = (a_rem/groups) * (b_rem/rem_g) + (b_rem/groups) * (a_rem/rem_g)): size = a_size + b_size, requests = 2
-                                case X + Z (p = (a_rem/groups) * (o_groups/rem_g) + (o_groups/groups) * (a_rem/rem_g)): size = a_size + b_size, requests = 2
-                                case Y + Z (p = (b_rem/groups) * (o_groups/rem_g) + (o_groups/groups) * (b_rem/rem_g)): size = a_size + b_size, requests = 2
+                                case X + X (p = (a_rem/groups) * trans(X -> X)): size = a_size, requests = 1
+                                case Y + Y (p = (b_rem/groups) * trans(Y -> Y)): size = b_size, requests = 1
+                                case Z + Z (p = (o_groups/groups) * trans(Z -> Z)): size = a_size + b_size, requests = 2
+                                case X + Y (p = (a_rem/groups) * trans(X -> Y) + (b_rem/groups) * trans(Y -> X)): size = a_size + b_size, requests = 2
+                                case X + Z (p = (a_rem/groups) * trans(X -> Z) + (o_groups/groups) * trans(Z -> X)): size = a_size + b_size, requests = 2
+                                case Y + Z (p = (b_rem/groups) * trans(Y -> Z) + (o_groups/groups) * trans(Z -> Y)): size = a_size + b_size, requests = 2
 
                                 MERGED CASE (N = 2):
-                                case X + X (p = (a_rem/groups) * ((a_rem - 1)/rem_g)): size = a_size, requests = 1
-                                case Y + Y (p = (b_rem/groups) * ((b_rem - 1)/rem_g)): size = b_size, requests = 1
-                                case Z + Z (p = (o_groups/groups) * (o_groups - 1)/rem_g): size = (a_size + b_size), requests = 1
-                                case X + Y (p = (a_rem/groups) * (b_rem/rem_g) + (b_rem/groups) * (a_rem/rem_g)): size = a_size + b_size, requests = 2
-                                case X + Z (p = (a_rem/groups) * (o_groups/rem_g) + (o_groups/groups) * (a_rem/rem_g)): size = a_size + (a_size + b_size), requests = 2
-                                case Y + Z (p = (b_rem/groups) * (o_groups/rem_g) + (o_groups/groups) * (b_rem/rem_g)): size = b_size + (a_size + b_size), requests = 2
+                                case X + X (p = (a_rem/groups) * trans(X -> X)): size = a_size, requests = 1
+                                case Y + Y (p = (b_rem/groups) * trans(Y -> Y)): size = b_size, requests = 1
+                                case Z + Z (p = (o_groups/groups) * trans(Z -> Z)): size = (a_size + b_size), requests = 1
+                                case X + Y (p = (a_rem/groups) * trans(X -> Y) + (b_rem/groups) * trans(Y -> X)): size = a_size + b_size, requests = 2
+                                case X + Z (p = (a_rem/groups) * trans(X -> Z) + (o_groups/groups) * trans(Z -> X)): size = a_size + (a_size + b_size), requests = 2
+                                case Y + Z (p = (b_rem/groups) * trans(Y -> Z) + (o_groups/groups) * trans(Z -> Y)): size = b_size + (a_size + b_size), requests = 2
 
                                 Request count is different in this case: Z + Z (better)
                                 Requests size is different (worse) in these cases: X + Z, Y + Z
 
-                                d_req_z_z = ((o_groups/groups) * (o_groups - 1)/rem_g) * (2 - 1)
-                                          = o_groups * (o_groups - 1) / (groups * rem_g)
-                                d_req_x_z = ((a_rem/groups) * (o_groups/rem_g) + (o_groups/groups) * (a_rem/rem_g)) * (2 - 2)
+                                d_req_z_z = ((o_groups/groups) * trans(Z -> Z)) * (2 - 1)
+                                          = (o_groups/groups) * trans(Z -> Z)
+                                d_req_x_z = ((a_rem/groups) * trans(X -> Z) + (o_groups/groups) * trans(Z -> X)) * (2 - 2)
                                           = 0
-                                d_req_y_z = ((b_rem/groups) * (o_groups/rem_g) + (o_groups/groups) * (b_rem/rem_g)) * (2 - 2)
+                                d_req_y_z = ((b_rem/groups) * trans(Y -> Z) + (o_groups/groups) * trans(Z -> Y)) * (2 - 2)
                                           = 0
 
-                                d_req(N = 2) = o_groups * (o_groups - 1) / (groups * rem_g)
+                                d_req(N = 2) = (o_groups/groups) * trans(Z -> Z)
 
-                                d_size_x_z = ((a_rem/groups) * (o_groups/rem_g) + (o_groups/groups) * (a_rem/rem_g)) * (a_size + b_size - (a_size + (a_size + b_size)))
-                                           = ((2 * a_rem * o_groups) / (groups * rem_g)) * (-a_size)
-                                           = -2 * a_rem * a_size * o_groups / (groups * rem_g)
-                                d_size_y_z = -2 * b_rem * b_size * o_groups / (groups * rem_g)
+                                d_size_x_z = ((a_rem/groups) * trans(X -> Z) + (o_groups/groups) * trans(Z -> X)) * (a_size + b_size - (a_size + (a_size + b_size)))
+                                           = ((a_rem/groups) * trans(X -> Z) + (o_groups/groups) * trans(Z -> X)) * (-a_size)
+                                           = -a_size * (a_rem * trans(X -> Z) + o_groups * trans(Z -> X)) / groups
+                                d_size_y_z = -b_size * (b_rem * trans(Y -> Z) + o_groups * trans(Z -> Y)) / groups
 
-                                d_size(N = 2) = -2 * (a_rem * a_size + b_rem * b_size) * o_groups / (groups * rem_g)
+                                d_size(N = 2) = -(a_size * (a_rem * trans(X -> Z) + o_groups * trans(Z -> X))
+                                                 + b_size * (b_rem * trans(Y -> Z) + o_groups * trans(Z -> Y))) / groups
 
                                 d(N = 2) = d_req(N = 2) * c_req + d_size(N = 2)
-                                         = (o_groups * (o_groups - 1) * c_req) / (groups * rem_g) - (2 * (a_rem * a_size + b_rem * b_size) * o_groups) / (groups * rem_g)
-                                         = (o_groups * (o_groups - 1) * c_req - 2 * (a_rem * a_size + b_rem * b_size) * o_groups) / (groups * rem_g)
+                                         = (o_groups * trans(Z -> Z) * c_req
+                                            - a_size * (a_rem * trans(X -> Z) + o_groups * trans(Z -> X))
+                                            - b_size * (b_rem * trans(Y -> Z) + o_groups * trans(Z -> Y))) / groups
                             */
 
                             /*
                                 d  = P(N = 1) * d(N = 1) + P(N = 2) * d(N = 2)
                             */
 
-                            /*
-                               Recall from above:
-                               d = d_req * c_req + d_size
-                               d_req = P(N = 1) * d_req(N = 1) + P(N = 2) * d_req(N = 2)
-
-                               `d_size` is always <= 0, so for d > 0, d_req * c_req must be
-                               positive:
-
-                               d > 0
-                               d_req * c_req > 0
-                               (P(N = 1) * o_groups / groups + P(N = 2) * o_groups * (o_groups - 1) / (groups * rem_g)) * c_req > 0
-                               P(N = 1) * o_groups / groups + P(N = 2) * o_groups * (o_groups - 1) / (groups * rem_g) > 0
-                               P(N = 1) * o_groups * rem_g + P(N = 2) * o_groups * (o_groups - 1) > 0
-                               o_groups * (P(N = 1) * rem_g + P(N = 2) * (o_groups - 1)) > 0
-                               o_groups > 0 && P(N = 1) * rem_g + P(N = 2) * (o_groups - 1) > 0
-                               o_groups > 0 && P(N = 1) * (groups - 1) + P(N = 2) * (o_groups - 1) > 0
-                               o_groups > 0 && groups >= 2
-                            */
-
-                            // It need to have some request count benefit, the
-                            // check for that has been derived above:
+                            // If there are no overlapping groups, there is no benefit to
+                            // merging - skip this process. Also, our code assumes that
+                            // more than one group requests these chunks. If it was just
+                            // one group requesting both it should already have been merged
+                            // in `grouped_chunk_items` above.
                             if o_groups == 0 || groups < 2 {
                                 continue;
                             }
@@ -464,16 +523,77 @@ pub async fn make_production_chunks(
                             // in `o_groups` would be a chunk group that requests both chunk items.
 
                             let mut is_priority_route = false;
+                            // Distinct co-clustered pair counts between the sets X (a_rem), Y
+                            // (b_rem) and Z (overlap). `c_ij` = ordered
+                            // pairs (g in i, h in j) that share at
+                            // least one cluster, each counted once. Row sums give each set's paired
+                            // degree (see `paired_*` below).
+                            let (mut c_xx, mut c_xy, mut c_xz, mut c_yy, mut c_yz, mut c_zz) =
+                                (0, 0, 0, 0, 0, 0);
                             if let (Some(a), Some(b)) =
                                 (&candidate.chunk_groups, &other.chunk_groups)
                             {
-                                let o = &***a & &***b; // `o_groups`
+                                let o = &***a & &***b; // `o_groups` (Z)
 
                                 // if there is one chunk group in `o_groups` that is used by a
                                 // priority route, we should prioritise merging these two chunk
                                 // items.
                                 is_priority_route = !o.is_disjoint(&heuristics.priority_routes);
+
+                                if has_clusters {
+                                    let x = &***a - &o; // a_rem groups: load only chunk A
+                                    let y = &***b - &o; // b_rem groups: load only chunk B
+
+                                    // Map each cluster to the candidate groups it contains.
+                                    let mut cluster_groups: FxHashMap<u16, RoaringBitmap> =
+                                        FxHashMap::default();
+                                    for set in [&x, &y, &o] {
+                                        for index in set.iter() {
+                                            for &c in &heuristics.clusters[index as usize] {
+                                                cluster_groups.entry(c).or_default().insert(index);
+                                            }
+                                        }
+                                    }
+
+                                    // Groups sharing >= 1 cluster with `index`, deduped across
+                                    // clusters (excluding `index` itself) so each pair counts once.
+                                    let partners = |index: u32| {
+                                        let mut p = RoaringBitmap::new();
+                                        for &c in &heuristics.clusters[index as usize] {
+                                            if let Some(groups) = cluster_groups.get(&c) {
+                                                p |= groups;
+                                            }
+                                        }
+                                        p.remove(index);
+                                        p
+                                    };
+
+                                    // Accumulate each ordered pair from its source group's set.
+                                    // c_xy/c_xz/c_yz are symmetric, so each is summed from one
+                                    // side.
+                                    for index in x.iter() {
+                                        let p = partners(index);
+                                        c_xx += (&p & &x).len() as i64;
+                                        c_xy += (&p & &y).len() as i64;
+                                        c_xz += (&p & &o).len() as i64;
+                                    }
+                                    for index in y.iter() {
+                                        let p = partners(index);
+                                        c_yy += (&p & &y).len() as i64;
+                                        c_yz += (&p & &o).len() as i64;
+                                    }
+                                    for index in o.iter() {
+                                        c_zz += (&partners(index) & &o).len() as i64;
+                                    }
+                                }
                             }
+
+                            // Paired degree of each set: how many groups a first pick in that set
+                            // is paired with, summed over the set (normalized per first pick in
+                            // Step 2 by dividing by the set size).
+                            let paired_x = c_xx + c_xy + c_xz;
+                            let paired_y = c_xy + c_yy + c_yz;
+                            let paired_z = c_xz + c_yz + c_zz;
 
                             let p1 = if is_priority_route {
                                 ((default_p1 * priority_boost_percent) / 100).min(100)
@@ -483,10 +603,72 @@ pub async fn make_production_chunks(
 
                             let p2 = 100 - p1;
 
+                            // `d(N = 2)` scaled by (rem_g * groups) / o_groups (see above).
+                            let d_n2 = if paired_x == 0 && paired_y == 0 && paired_z == 0 {
+                                // No co-clustered pairs here: use the exact non-cluster value.
+                                (o_groups - 1) * c_req - 2 * (a_rem * a_size + b_rem * b_size)
+                            } else {
+                                // Graded cluster case: weight the Z-involving transitions by how
+                                // strongly the sets are co-clustered. `cf` is the chance a
+                                // navigation stays within a cluster; `1 - cf` spreads over the
+                                // non-paired routes. Computed in f64 (transient) and truncated back
+                                // to the i64 `d_n2`.
+                                const CF: f64 = 0.6;
+                                let rem_g = rem_g as f64;
+
+                                /* transition_probability(source -> dest): probability that, after landing on a page
+                                in the `source` set, the next navigation goes to the `dest` set. `cf`
+                                of the time it stays within a cluster (split across the source's
+                                pairs); the rest spreads over the non-paired groups.
+
+                                - pairs_to_dest: co-clustered pairs from source to dest
+                                - source_pairs: all co-clustered pairs leaving source (its row sum)
+                                - source_size: number of groups in the source set
+                                - dest_size: groups in the dest set (minus 1 if source == dest)
+
+                                The source size cancels in the paired term and folds into the
+                                non-paired term, so both share the `rem_g` scale. */
+                                let transition_probability =
+                                    |pairs_to_dest: i64,
+                                     source_pairs: i64,
+                                     source_size: i64,
+                                     dest_size: i64| {
+                                        let pairs_to_dest = pairs_to_dest as f64;
+                                        let source_pairs = source_pairs as f64;
+                                        let source_size = source_size as f64;
+                                        let dest_size = dest_size as f64;
+                                        if source_pairs == 0.0 {
+                                            // Source has no pairs: navigate uniformly.
+                                            return dest_size / rem_g;
+                                        }
+                                        let non_paired = rem_g * source_size - source_pairs;
+                                        if non_paired <= 0.0 {
+                                            // Every other group is paired: all weight on the pairs.
+                                            return pairs_to_dest / source_pairs;
+                                        }
+                                        let non_paired_to_dest =
+                                            dest_size * source_size - pairs_to_dest;
+                                        CF * (pairs_to_dest / source_pairs)
+                                            + (1.0 - CF) * (non_paired_to_dest / non_paired)
+                                    };
+
+                                let p_zz =
+                                    transition_probability(c_zz, paired_z, o_groups, o_groups - 1);
+                                let p_zx = transition_probability(c_xz, paired_z, o_groups, a_rem);
+                                let p_zy = transition_probability(c_yz, paired_z, o_groups, b_rem);
+                                let p_xz = transition_probability(c_xz, paired_x, a_rem, o_groups);
+                                let p_yz = transition_probability(c_yz, paired_y, b_rem, o_groups);
+
+                                let o = o_groups as f64;
+                                let d = o * p_zz * c_req as f64
+                                    - a_size as f64 * (a_rem as f64 * p_xz + o * p_zx)
+                                    - b_size as f64 * (b_rem as f64 * p_yz + o * p_zy);
+                                // d_n2 = d(N = 2) * (rem_g * groups) / o_groups (see above).
+                                (d * rem_g / o) as i64
+                            };
+
                             // pre_dw = PROB_SCALE * d * (rem_g * groups) / o_groups
-                            let pre_dw = p1 * rem_g * c_req
-                                + p2 * ((o_groups - 1) * c_req
-                                    - 2 * (a_rem * a_size + b_rem * b_size));
+                            let pre_dw = p1 * rem_g * c_req + p2 * d_n2;
                             // It need to have some runtime benefit of merging the chunks
                             if pre_dw < 0 {
                                 continue;
